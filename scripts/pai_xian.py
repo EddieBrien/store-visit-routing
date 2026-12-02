@@ -1,6 +1,14 @@
 # -*- coding: utf-8 -*-
-"""排线阶段：读统一 poi_cache.csv → 均衡分 5 圈（周一~周五）→ 组内最近邻 →
-按拜访频次分配第几周 → 产出三件套（跑店排线.xlsx / 导入模板_已填.xlsx / 路线.kml）。
+"""排线阶段：读统一 poi_cache.csv → 邻近分组 → 距离优先分 5 圈（周一~周五）→
+组内最近邻 + 2-opt → 按拜访频次分配第几周 → 产出三件套（跑店排线.xlsx /
+导入模板_已填.xlsx / 路线.kml）。
+
+核心原则：**距离优先**。
+1. 先把 radius 内（默认 300 米）的门店连成"不可拆组"，一个组永远在同一天，
+   避免为了凑工作量把隔壁店拆到不同天；
+2. 再以组为单位分天，目标是最小化"门店到当天质心"的总距离，
+   只保留"每天至少 min_per_day 家"这一条硬约束；
+3. 拜访频次不影响分天，只影响「第几周」。
 
 坐标体系全程 GCJ-02，不转 WGS-84。
 """
@@ -9,6 +17,7 @@ import csv
 import html
 import math
 import os
+import random
 
 import openpyxl
 from openpyxl import Workbook
@@ -22,8 +31,12 @@ DAYS = ["周一", "周二", "周三", "周四", "周五"]
 COLORS = ["#7E97FF", "#12E3AA", "#FFBF00", "#FF983F", "#FF6968"]
 OK = ("exact", "base", "geocode")
 
+GROUP_RADIUS = 300.0      # 邻近分组半径（米）
+MIN_PER_DAY_RATIO = 0.8   # 默认每天下限 = 平均家数 × 该比例
+WORKLOAD_WEIGHT = 200.0   # 工作量均衡权重（越小越"只看距离"，0 = 完全不看频次）
 
-# ---------------- 分组算法（本地计算，无高德调用） ----------------
+
+# ---------------- 几何工具（本地计算，无高德调用） ----------------
 def project(pts):
     lat0 = sum(p["lat"] for p in pts) / len(pts)
     cos = math.cos(math.radians(lat0))
@@ -37,155 +50,187 @@ def d2(a, b):
     return (a["x"] - b["x"]) ** 2 + (a["y"] - b["y"]) ** 2
 
 
-def init_centroids(pts, k):
-    idx = [0]
-    while len(idx) < k:
-        best_i, best_d = -1, -1.0
-        for i, p in enumerate(pts):
-            d = min(d2(p, pts[j]) for j in idx)
-            if d > best_d:
-                best_d, best_i = d, i
-        idx.append(best_i)
-    return [(pts[i]["x"], pts[i]["y"]) for i in idx]
+def build_groups(pts, radius):
+    """把 radius 内的门店并成一组（单链并查集），返回 [[index, ...], ...]。"""
+    n = len(pts)
+    parent = list(range(n))
 
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
 
-def min_cost_assignment(cost, caps):
-    n, k = len(cost), len(caps)
-    S, T = 0, n + k + 1
-
-    def pid(i):
-        return 1 + i
-
-    def cid(j):
-        return 1 + n + j
-
-    N = n + k + 2
-    graph = [[] for _ in range(N)]
-
-    def add(u, v, cap, c):
-        graph[u].append([v, cap, c, len(graph[v])])
-        graph[v].append([u, 0, -c, len(graph[u]) - 1])
-
+    r2 = radius * radius
     for i in range(n):
-        add(S, pid(i), 1, 0)
-        for j in range(k):
-            add(pid(i), cid(j), 1, cost[i][j])
-    for j in range(k):
-        add(cid(j), T, caps[j], 0)
+        for j in range(i + 1, n):
+            if d2(pts[i], pts[j]) < r2:
+                a, b = find(i), find(j)
+                if a != b:
+                    parent[a] = b
 
-    flow = 0
-    while flow < n:
-        dist = [float("inf")] * N
-        inq = [False] * N
-        prevv = [-1] * N
-        preve = [-1] * N
-        dist[S] = 0.0
-        q = [S]
-        inq[S] = True
-        while q:
-            u = q.pop(0)
-            inq[u] = False
-            for ei, e in enumerate(graph[u]):
-                v, cap, c, _ = e
-                if cap > 0 and dist[v] > dist[u] + c + 1e-9:
-                    dist[v] = dist[u] + c
-                    prevv[v] = u
-                    preve[v] = ei
-                    if not inq[v]:
-                        q.append(v)
-                        inq[v] = True
-        if dist[T] == float("inf"):
-            break
-        d = float("inf")
-        v = T
-        while v != S:
-            d = min(d, graph[prevv[v]][preve[v]][1])
-            v = prevv[v]
-        v = T
-        while v != S:
-            e = graph[prevv[v]][preve[v]]
-            e[1] -= d
-            graph[v][e[3]][1] += d
-            v = prevv[v]
-        flow += d
-
-    assign = [-1] * n
+    buckets = {}
     for i in range(n):
-        u = pid(i)
-        for e in graph[u]:
-            v, cap, _, _ = e
-            if n + 1 <= v <= n + k and cap == 0:
-                assign[i] = v - n - 1
-    return assign
+        buckets.setdefault(find(i), []).append(i)
+    return list(buckets.values())
 
 
-def balanced_kmeans(pts, k, targets, iters=40):
-    cents = init_centroids(pts, k)
+def _group_meta(pts, groups):
+    meta = []
+    for g in groups:
+        n = len(g)
+        meta.append({
+            "idx": g,
+            "n": n,
+            "w": sum(freq_weight(pts[i].get("freq")) / 4.0 for i in g),
+            "x": sum(pts[i]["x"] for i in g) / n,
+            "y": sum(pts[i]["y"] for i in g) / n,
+        })
+    return meta
+
+
+def _day_metrics(assign, meta, k):
+    sx = [0.0] * k
+    sy = [0.0] * k
+    sizes = [0] * k
+    for gi, g in enumerate(meta):
+        j = assign[gi]
+        sizes[j] += g["n"]
+        sx[j] += g["x"] * g["n"]
+        sy[j] += g["y"] * g["n"]
+    cents = [(sx[j] / sizes[j], sy[j] / sizes[j]) if sizes[j] else (0.0, 0.0) for j in range(k)]
+    return cents, sizes
+
+
+def _assign_cost(assign, meta, k, lower, upper, workload_weight):
+    cents, sizes = _day_metrics(assign, meta, k)
+    dist = 0.0
+    for gi, g in enumerate(meta):
+        cx, cy = cents[assign[gi]]
+        dist += g["n"] * math.hypot(g["x"] - cx, g["y"] - cy)
+    pen = 0.0
+    p = 5e5
+    for s in sizes:
+        if s < lower:
+            pen += p * (lower - s) ** 2
+        elif s > upper:
+            pen += p * (s - upper) ** 2
+    # 轻微的工作量均衡：只做微调，不为了凑工作量牺牲地理
+    if workload_weight:
+        wk = [0.0] * k
+        for gi, g in enumerate(meta):
+            wk[assign[gi]] += g["w"]
+        mean_w = sum(wk) / k
+        pen += workload_weight * sum((w - mean_w) ** 2 for w in wk)
+    return dist + pen
+
+
+def assign_groups(pts, groups, k, min_per_day, workload_weight=WORKLOAD_WEIGHT, iters=15000, restarts=5):
+    """以组为单位分天：距离优先，硬约束是每天家数 ∈ [lower, upper]。"""
+    meta = _group_meta(pts, groups)
+    n = len(pts)
+    lower = max(1, int(min_per_day))
+    if lower * k > n:
+        lower = max(1, n // k)
+    upper = max(int(math.ceil(n / k * 1.3)), lower + 2, int(math.ceil(n / k)) + 2)
+    upper = min(upper, n)
+
     best = None
-    for _ in range(iters):
-        cost = [[int(round((pts[i]["x"] - cents[j][0]) ** 2 + (pts[i]["y"] - cents[j][1]) ** 2))
-                 for j in range(k)] for i in range(len(pts))]
-        assign = min_cost_assignment(cost, targets)
-        clusters = [[] for _ in range(k)]
-        for i, j in enumerate(assign):
-            clusters[j].append(i)
-        new = []
-        for cl in clusters:
-            new.append((sum(pts[i]["x"] for i in cl) / len(cl),
-                        sum(pts[i]["y"] for i in cl) / len(cl)))
-        tot = sum((pts[i]["x"] - new[j][0]) ** 2 + (pts[i]["y"] - new[j][1]) ** 2
-                  for j, cl in enumerate(clusters) for i in cl)
-        if best is None or tot < best[0]:
-            best = (tot, clusters)
-        if max(abs(new[j][0] - cents[j][0]) + abs(new[j][1] - cents[j][1])
-               for j in range(k)) < 1e-6:
-            break
-        cents = new
-    return best[1]
+    for rs in range(restarts):
+        rnd = random.Random(1000 + rs)
+        # 初始：最远点选 k 个组中心，各组就近归属
+        if len(meta) <= k:
+            assign = [i % k for i in range(len(meta))]
+        else:
+            idx = [rnd.randrange(len(meta))]
+            while len(idx) < k:
+                idx.append(max(range(len(meta)),
+                               key=lambda i: min(math.hypot(meta[i]["x"] - meta[j]["x"],
+                                                            meta[i]["y"] - meta[j]["y"]) for j in idx)))
+            assign = [min(range(k), key=lambda j: math.hypot(g["x"] - meta[idx[j]]["x"],
+                                                             g["y"] - meta[idx[j]]["y"]))
+                      for g in meta]
+        cur = _assign_cost(assign, meta, k, lower, upper, workload_weight)
+        temp = 3000.0
+        for _ in range(iters):
+            temp = max(0.5, temp * 0.9999)
+            if rnd.random() < 0.75:
+                gi = rnd.randrange(len(meta))
+                j = rnd.randrange(k)
+                if assign[gi] == j:
+                    continue
+                old = assign[gi]
+                assign[gi] = j
+                c = _assign_cost(assign, meta, k, lower, upper, workload_weight)
+                if c < cur or rnd.random() < math.exp((cur - c) / temp):
+                    cur = c
+                else:
+                    assign[gi] = old
+            else:
+                a, b = rnd.randrange(len(meta)), rnd.randrange(len(meta))
+                if a == b or assign[a] == assign[b]:
+                    continue
+                assign[a], assign[b] = assign[b], assign[a]
+                c = _assign_cost(assign, meta, k, lower, upper, workload_weight)
+                if c < cur or rnd.random() < math.exp((cur - c) / temp):
+                    cur = c
+                else:
+                    assign[a], assign[b] = assign[b], assign[a]
+        val = _assign_cost(assign, meta, k, lower, upper, workload_weight)
+        if best is None or val < best[0]:
+            best = (val, assign[:])
+    return best[1], meta, lower, upper
 
 
 def order_route(pts, indices):
-    remaining = set(indices)
-    cur = min(remaining, key=lambda i: pts[i]["lng"])
-    remaining.remove(cur)
-    route = [cur]
-    while remaining:
-        nxt = min(remaining, key=lambda i: d2(pts[i], pts[cur]))
-        route.append(nxt)
-        remaining.remove(nxt)
-        cur = nxt
-    return route
+    """多起点最近邻 + 2-opt，返回该天门店顺序。"""
+    indices = list(indices)
+    if not indices:
+        return []
+
+    def nn(start):
+        rem = set(indices)
+        rem.remove(start)
+        route = [start]
+        cur = start
+        while rem:
+            nxt = min(rem, key=lambda i: d2(pts[i], pts[cur]))
+            route.append(nxt)
+            rem.remove(nxt)
+            cur = nxt
+        return route
+
+    def two_opt(r):
+        improved = True
+        while improved:
+            improved = False
+            for i in range(len(r) - 2):
+                for j in range(i + 2, len(r)):
+                    if j == len(r) - 1 and i == 0:
+                        continue
+                    a, b = r[i], r[i + 1]
+                    c, e = r[j], (r[j + 1] if j + 1 < len(r) else None)
+                    if e is None:
+                        continue
+                    cur_len = math.sqrt(d2(pts[a], pts[b])) + math.sqrt(d2(pts[c], pts[e]))
+                    new_len = math.sqrt(d2(pts[a], pts[c])) + math.sqrt(d2(pts[b], pts[e]))
+                    if new_len + 1e-9 < cur_len:
+                        r[i + 1:j + 1] = reversed(r[i + 1:j + 1])
+                        improved = True
+        return r
+
+    def length(r):
+        return sum(math.sqrt(d2(pts[r[i]], pts[r[i + 1]])) for i in range(len(r) - 1))
+
+    by_lng = sorted(indices, key=lambda i: pts[i]["lng"])
+    starts = by_lng[:3] + by_lng[-2:]
+    candidates = [two_opt(nn(s)) for s in starts]
+    return min(candidates, key=length)
 
 
 def freq_weight(freq):
     """周访=4 两周=2 四周=1（一个月四周的工作量权重）。"""
     return {"一周一次": 4, "两周一次": 2, "四周一次": 1}.get(freq, 4)
-
-
-def rebalance(pts, clusters):
-    """把重区里的店挪到轻区，让每天工作量（按周加权）尽量均衡。"""
-    for _ in range(500):
-        w = [sum(freq_weight(pts[i]["freq"]) for i in cl) for cl in clusters]
-        mx = max(range(K), key=lambda j: w[j])
-        mn = min(range(K), key=lambda j: w[j])
-        gap = w[mx] - w[mn]
-        if gap <= 2:
-            break
-        cx = sum(pts[i]["x"] for i in clusters[mn]) / len(clusters[mn])
-        cy = sum(pts[i]["y"] for i in clusters[mn]) / len(clusters[mn])
-        cands = sorted(clusters[mx], key=lambda idx: (
-            freq_weight(pts[idx]["freq"]),
-            (pts[idx]["x"] - cx) ** 2 + (pts[idx]["y"] - cy) ** 2))
-        moved = False
-        for i in cands:
-            if w[mx] - freq_weight(pts[i]["freq"]) >= w[mn]:
-                clusters[mx].remove(i)
-                clusters[mn].append(i)
-                moved = True
-                break
-        if not moved:
-            break
-    return clusters
 
 
 # ---------------- 排线主流程 ----------------
@@ -197,7 +242,8 @@ def load_poi_cache(out_dir):
     return rows
 
 
-def route_stage(out_dir):
+def route_stage(out_dir, min_per_day=None, group_radius=GROUP_RADIUS,
+                workload_weight=WORKLOAD_WEIGHT):
     rows = load_poi_cache(out_dir)
 
     # 去重：同一店名只保留首行
@@ -234,10 +280,21 @@ def route_stage(out_dir):
     project(pts)
     n = len(pts)
 
-    base, rem = divmod(n, K)
-    targets = [base + (1 if j < rem else 0) for j in range(K)]
-    clusters = balanced_kmeans(pts, K, targets)
-    clusters = rebalance(pts, clusters)
+    if min_per_day is None:
+        min_per_day = max(1, int(round(n / K * MIN_PER_DAY_RATIO)))
+
+    groups = build_groups(pts, group_radius)
+    if len(groups) < K:
+        groups = [[i] for i in range(n)]
+    assign, meta, lower, upper = assign_groups(
+        pts, groups, K, min_per_day, workload_weight=workload_weight)
+
+    clusters = [[] for _ in range(K)]
+    for gi, g in enumerate(meta):
+        clusters[assign[gi]].extend(g["idx"])
+
+    print(f"邻近分组：{len(groups)} 组（半径 {group_radius:.0f} 米），"
+          f"最大组 {max(len(g) for g in groups)} 家；每天家数约束 {lower}-{upper}")
 
     # 按质心经度从西到东 → 周一~周五
     order = sorted(range(K), key=lambda j: sum(pts[i]["lng"] for i in clusters[j]) / len(clusters[j]))
@@ -247,7 +304,7 @@ def route_stage(out_dir):
             pts[i]["day"] = DAYS[d]
             pts[i]["seq"] = k
 
-    # 周次均衡分配
+    # 周次均衡分配（频次只影响第几周，不影响分天）
     cnt = {d: {w: 0 for w in range(1, 5)} for d in DAYS}
     for p in pts:
         if p["freq"] == "一周一次":
@@ -267,10 +324,10 @@ def route_stage(out_dir):
             p["week"] = f"第{best_w}周"
             cnt[p["day"]][best_w] += 1
 
-    print("\n每天家数（按周）：")
-    for d in DAYS:
+    print("\n每天家数（总店数 / 按周拜访）：")
+    for d, route in zip(DAYS, day_routes):
         line = [f"第{w}周={cnt[d][w]}" for w in range(1, 5)]
-        print(f"  {d}：{line}")
+        print(f"  {d}：总店 {len(route)} 家，{line}")
 
     write_template(out_dir, day_routes, pts, blank)
     write_kml(out_dir, day_routes, pts, blank)
@@ -353,13 +410,16 @@ def write_schedule(out_dir, day_routes, pts, blank, cnt):
     ws2.cell(1, 1, "星期几").font = Font(bold=True)
     for w in range(1, 5):
         ws2.cell(1, 1 + w, f"第{w}周").font = Font(bold=True)
+    ws2.cell(1, 6, "总店数").font = Font(bold=True)
     for ri, d in enumerate(DAYS, 2):
         ws2.cell(ri, 1, d)
         for w in range(1, 5):
             ws2.cell(ri, 1 + w, cnt[d][w])
+        ws2.cell(ri, 6, len(day_routes[ri - 2]))
     ws2.cell(2 + K, 1, "合计")
     for w in range(1, 5):
         ws2.cell(2 + K, 1 + w, sum(cnt[d][w] for d in DAYS))
+    ws2.cell(2 + K, 6, sum(len(r) for r in day_routes))
 
     wb.save(os.path.join(out_dir, "跑店排线.xlsx"))
     print("  已写 跑店排线.xlsx（周一到周五 + 频次 + 第几周 + 每日家数）")

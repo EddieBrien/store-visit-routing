@@ -61,6 +61,12 @@ def main():
     ap.add_argument("--outdir", default="output", help="输出目录（默认 ./output）")
     ap.add_argument("--amap-key", default="", help="高德 Web 服务 key（优先于环境变量）")
     ap.add_argument("--stage", default="all", choices=["all", "geocode", "backfill", "route"])
+    ap.add_argument("--min-per-day", type=int, default=None,
+                    help="每天至少排多少家（默认取平均家数×0.8；传 0 表示不设下限）")
+    ap.add_argument("--group-radius", type=float, default=300.0,
+                    help="邻近分组半径（米），同组门店一定排在同一天，默认 300")
+    ap.add_argument("--workload-weight", type=float, default=200.0,
+                    help="工作量均衡权重：越小越只看距离，0 = 完全按距离分，默认 200")
     args = ap.parse_args()
 
     import poi_geocode as pg
@@ -109,7 +115,8 @@ def main():
         stage = "route"
 
     if stage == "route":
-        px.route_stage(outdir)
+        px.route_stage(outdir, min_per_day=args.min_per_day,
+                       group_radius=args.group_radius, workload_weight=args.workload_weight)
         _write_marker(marker, "done")
         print("\n全部完成。三件套已输出到：", outdir)
 
